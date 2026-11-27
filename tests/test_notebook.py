@@ -1,7 +1,11 @@
 import contextlib
+import base64
 import io
 import json
+import os
+import re
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -12,9 +16,12 @@ import numpy as np
 import pymupdf
 import torch
 from PIL import Image, PngImagePlugin
+from spandrel import SizeRequirements
 
 
-NOTEBOOK = Path(__file__).resolve().parents[1] / "MangaJaNai_Colab.ipynb"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+GPU_NOTEBOOK = REPO_ROOT / "MangaJaNai_Colab_GPU.ipynb"
+TPU_NOTEBOOK = REPO_ROOT / "MangaJaNai_Colab_TPU.ipynb"
 torch.set_num_threads(1)
 
 
@@ -41,6 +48,10 @@ class TestPool:
         self.illustration_selection = namespace["ILLUSTRATION_SELECTION"]
         self.model_path = namespace["MODEL_PATH"].strip()
         self.cache = Path(namespace["OUTPUT_DIR"]) / "models"
+        if "PRECISION" in namespace:
+            self.precision = namespace["PRECISION"]
+        if "COMPILE_MODEL" in namespace:
+            self.compile_model = namespace["COMPILE_MODEL"]
         self.model = model
         self.requests = requests
 
@@ -52,10 +63,24 @@ class TestPool:
 class TestDescriptor:
     scale = 2
     supports_half = True
+    supports_bfloat16 = True
     device = torch.device("cpu")
+    dtype = torch.float32
+
+    def __init__(self, size_requirements=None):
+        self.size_requirements = size_requirements or SizeRequirements()
+        self.model = SmallModel()
+        self.to_calls = []
 
     def eval(self):
         return self
+
+    def to(self, *args, **kwargs):
+        self.to_calls.append((args, kwargs))
+        return self
+
+    def __call__(self, tensor):
+        return self.model(tensor)
 
     half = cuda = eval
 
@@ -66,7 +91,12 @@ def image_bytes(value=80, size=(19, 27), color=False, format="PNG"):
     return stream.getvalue()
 
 
-class NotebookTests(unittest.TestCase):
+class SharedNotebookTests:
+    NOTEBOOK = None
+    INFER_LABEL = None
+    EXPECTED_ACCELERATOR = None
+    EXPECTED_DEFAULT_TILE = None
+
     def setUp(self):
         self.work = tempfile.TemporaryDirectory()
         self.addCleanup(self.work.cleanup)
@@ -74,14 +104,17 @@ class NotebookTests(unittest.TestCase):
         self.input = self.root / "input"
         self.output = self.root / "output"
         self.input.mkdir()
-        notebook = json.loads(NOTEBOOK.read_text())
-        self.ns = {}
+        notebook = json.loads(self.NOTEBOOK.read_text())
+        self.ns = {"__name__": "notebook_tests"}
         for cell in notebook["cells"]:
             if cell["id"] in {"config", "functions"}:
                 exec(cell["source"], self.ns)
-        self.ns.update(INPUT_DIR=str(self.input), OUTPUT_DIR=str(self.output))
+        self.ns.update(INPUT_DIR=str(self.input), OUTPUT_DIR=str(self.output), MODEL_SELECTION="1920p")
         self.model = SmallModel()
         self.requests = []
+
+    def patch_cache_clear(self):
+        raise NotImplementedError
 
     def run_batch(self, limit=None):
         output = io.StringIO()
@@ -89,40 +122,24 @@ class NotebookTests(unittest.TestCase):
             self.ns["run_batch"](TestPool(self.ns, self.model, self.requests), limit)
         self.last_output = output.getvalue()
 
+    def run_preview(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()), \
+                patch("IPython.display.display") as shown:
+            self.ns["run_preview"](TestPool(self.ns, self.model, self.requests))
+        self.last_output = output.getvalue()
+        return shown.call_args_list
+
     def test_notebook_structure_and_python(self):
-        notebook = nbformat.read(NOTEBOOK, as_version=4)
+        notebook = nbformat.read(self.NOTEBOOK, as_version=4)
         nbformat.validate(notebook)
+        self.assertEqual(notebook.metadata["accelerator"], self.EXPECTED_ACCELERATOR)
+        self.assertEqual(notebook.metadata["colab"]["name"], self.NOTEBOOK.name)
+        self.assertEqual(self.ns["TILE_SIZE"], self.EXPECTED_DEFAULT_TILE)
         for cell in notebook.cells:
+            self.assertNotIn("banner.svg", cell.source)
             if cell.cell_type == "code":
                 compile(cell.source, f"cell:{cell.id}", "exec")
-
-    def test_tiles_match_whole_page_at_odd_edges(self):
-        pixels = np.random.default_rng(1).integers(0, 256, size=(73, 91), dtype=np.uint8)
-        image = Image.fromarray(pixels).convert("RGB")
-        model = SmallModel(smooth=True)
-        whole = self.ns["infer"](image, model, 0)
-        tiled = self.ns["infer"](image, model, 16)
-        self.assertEqual(tiled.size, (182, 146))
-        np.testing.assert_array_equal(np.asarray(whole), np.asarray(tiled))
-
-    def test_oom_retries_then_stops_at_minimum(self):
-        sizes = []
-
-        def run(image, model, tile):
-            sizes.append(tile)
-            if tile != 128:
-                raise torch.cuda.OutOfMemoryError("test")
-            return image
-
-        image = Image.new("RGB", (3, 3))
-        with patch.dict(self.ns, infer=run), patch("torch.cuda.empty_cache"), contextlib.redirect_stdout(io.StringIO()):
-            result, tile = self.ns["upscale"](image, self.model, 0)
-        self.assertIs(result, image)
-        self.assertEqual(sizes, [0, 512, 256, 128])
-        self.assertEqual(tile, 128)
-        with patch.dict(self.ns, infer=Mock(side_effect=torch.cuda.OutOfMemoryError("test"))):
-            with self.assertRaisesRegex(RuntimeError, "128"):
-                self.ns["upscale"](image, self.model, 128)
 
     def test_nan_never_becomes_a_saved_black_page(self):
         model = Mock(device=torch.device("cpu"), dtype=torch.float32)
@@ -194,7 +211,7 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual(self.model.calls, 2)
         with Image.open(output) as image:
             self.assertEqual(image.getpixel((0, 0)), 160)
-        self.ns["TILE_SIZE"] = 512
+        self.ns["TILE_SIZE"] = 256 if self.ns["TILE_SIZE"] == 512 else 512
         self.run_batch()
         self.assertEqual(self.model.calls, 3)
         output.write_bytes(output.read_bytes()[:100])
@@ -370,20 +387,6 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual(self.requests[-3:], [1920, 1920, 1920])
         self.assertGreater(self.model.calls, first_calls)
 
-    def test_legacy_1920p_checkpoint_is_reused(self):
-        raw = image_bytes()
-        (self.input / "001.png").write_bytes(raw)
-        output = self.output / "pages" / "_images" / "001.png.png"
-        output.parent.mkdir(parents=True)
-        original_settings = json.dumps({"version": 1, "model": self.ns["MODELS"][1920][1], "tile": 0, "pad": 32})
-        signature = self.ns["hashlib"].sha256(original_settings.encode() + raw).hexdigest()
-        metadata = PngImagePlugin.PngInfo()
-        metadata.add_text("mangajanai_signature", signature)
-        Image.new("L", (38, 54), 80).save(output, pnginfo=metadata)
-        self.run_batch()
-        self.assertEqual(self.model.calls, 0)
-        self.assertTrue((self.output / "books" / "images.2x.zip").is_file())
-
     def test_changed_zip_content_is_rebuilt_from_checkpoints(self):
         (self.input / "001.png").write_bytes(image_bytes())
         self.run_batch()
@@ -456,7 +459,7 @@ class NotebookTests(unittest.TestCase):
         loader = Mock()
         loader.load_from_file.side_effect = lambda path: TestDescriptor()
         with patch.dict(self.ns, MODELS=specs, ImageModelDescriptor=TestDescriptor, ModelLoader=Mock(return_value=loader)), \
-                patch("urllib.request.urlopen", download), patch("torch.cuda.empty_cache"), \
+                patch("urllib.request.urlopen", download), self.patch_cache_clear(), \
                 contextlib.redirect_stdout(io.StringIO()):
             pool = self.ns["ModelPool"]()
             first = pool.get(1920)
@@ -488,7 +491,7 @@ class NotebookTests(unittest.TestCase):
         self.ns.update(MODEL_SELECTION="1920p", MODEL_PATH="")
         pool = TestPool(self.ns, self.model, self.requests)
         self.ns["MODEL_SELECTION"] = "1600p"
-        with self.assertRaisesRegex(ValueError, "step 4"):
+        with self.assertRaisesRegex(ValueError, "step 2"):
             self.ns["run_batch"](pool)
 
     def test_zip_packing_reads_local_pages_and_reports_stage_times(self):
@@ -502,7 +505,7 @@ class NotebookTests(unittest.TestCase):
 
         with patch.dict(self.ns, pack_zip=check_local):
             self.run_batch()
-        for label in ("PDF rendering", "GPU inference", "PNG encoding", "Drive checkpoints", "ZIP upload and verification"):
+        for label in ("PDF rendering", self.INFER_LABEL, "PNG encoding", "Drive checkpoints", "ZIP upload and verification"):
             self.assertIn(label, self.last_output)
 
     def test_small_trial_keeps_checkpoints_even_if_cleanup_is_enabled(self):
@@ -565,6 +568,7 @@ class NotebookTests(unittest.TestCase):
             self.assertEqual(image.getpixel((0, 0)), (220, 40, 10))
 
     def test_color_tile_fallback_does_not_limit_black_and_white_model(self):
+        self.ns["TILE_SIZE"] = 0
         (self.input / "001.png").write_bytes(image_bytes((220, 40, 10), color=True))
         (self.input / "002.png").write_bytes(image_bytes())
         (self.input / "003.png").write_bytes(image_bytes((180, 30, 10), color=True))
@@ -596,7 +600,7 @@ class NotebookTests(unittest.TestCase):
         download = Mock(return_value=io.BytesIO(package))
         with patch.dict(self.ns, ILLUSTRATION_MODELS=specs, ILLUSTRATION_PACKAGES=packages,
                         ImageModelDescriptor=TestDescriptor, ModelLoader=Mock(return_value=loader)), \
-                patch("urllib.request.urlopen", download), patch("torch.cuda.empty_cache"), \
+                patch("urllib.request.urlopen", download), self.patch_cache_clear(), \
                 contextlib.redirect_stdout(io.StringIO()):
             pool = self.ns["ModelPool"]()
             pool.get("V3detail FDAT")
@@ -627,15 +631,483 @@ class NotebookTests(unittest.TestCase):
         loader.load_from_file.return_value = TestDescriptor()
         with patch.dict(self.ns, MODELS=manga, ILLUSTRATION_MODELS=illustration,
                         ImageModelDescriptor=TestDescriptor, ModelLoader=Mock(return_value=loader)), \
-                patch("torch.cuda.empty_cache"), contextlib.redirect_stdout(io.StringIO()):
+                self.patch_cache_clear(), contextlib.redirect_stdout(io.StringIO()):
             self.ns["ModelPool"]().get("V3denoise FDAT")
         loader.load_from_file.assert_called_once_with(color)
 
     def test_illustration_selection_change_requires_pool_refresh(self):
         pool = TestPool(self.ns, self.model, self.requests)
         self.ns["ILLUSTRATION_SELECTION"] = "V3detail SPAN"
-        with self.assertRaisesRegex(ValueError, "step 4"):
+        with self.assertRaisesRegex(ValueError, "step 2"):
             self.ns["run_batch"](pool)
+
+    def test_spot_color_is_preserved_and_manual_modes_invalidate_cached_results(self):
+        image = Image.new("RGB", (256, 256), (180, 180, 180))
+        image.paste((220, 40, 10), (0, 0, 16, 16))
+        stream = io.BytesIO()
+        image.save(stream, format="PNG")
+        (self.input / "spot.png").write_bytes(stream.getvalue())
+        self.assertTrue(self.ns["is_color"](image))
+        self.ns["COLOR_MODE"] = "Grayscale"
+        self.assertFalse(self.ns["is_color"](Image.new("RGB", (32, 32), (240, 225, 200))))
+        self.run_batch()
+        output = self.output / "pages" / "_images" / "spot.png.png"
+        with Image.open(output) as saved:
+            self.assertEqual(saved.mode, "L")
+        self.ns["COLOR_MODE"] = "Auto"
+        self.run_batch()
+        self.assertEqual(self.model.calls, 2)
+        with Image.open(output) as saved:
+            self.assertEqual(saved.mode, "RGB")
+            self.assertEqual(saved.getpixel((0, 0)), (220, 40, 10))
+        self.ns["COLOR_MODE"] = "Color"
+        self.assertTrue(self.ns["is_color"](Image.new("RGB", (32, 32), (180, 180, 180))))
+        self.run_batch()
+        self.assertEqual(self.model.calls, 3)
+
+    def test_preview_selects_pages_displays_comparisons_and_preserves_formal_outputs(self):
+        source = self.input / "Book.cbz"
+        with ZipFile(source, "w") as archive:
+            for index in range(1, 4):
+                archive.writestr(f"{index}.png", image_bytes(index * 50))
+        self.run_batch()
+        previous = {path.relative_to(self.output): path.read_bytes()
+                    for path in self.output.rglob("*") if path.is_file()}
+        self.ns.update(PREVIEW_BOOK="Book.cbz", PREVIEW_PAGES="2")
+        shown = self.run_preview()
+        self.assertEqual(len(shown), 1)
+        html = shown[0].args[0].data
+        self.assertIn("Book.cbz / 2.png.png", html)
+        self.assertIn("Original", html)
+        self.assertIn("Result", html)
+        self.assertIn("Detail at output pixel size", html)
+        self.assertEqual({path.relative_to(self.output): path.read_bytes()
+                          for path in self.output.rglob("*") if path.is_file()}, previous)
+        self.assertIsNotNone(self.ns["_preview_state"])
+
+    def test_preview_does_not_create_checkpoints_or_render_unselected_pdf_pages(self):
+        source = self.input / "Book.pdf"
+        with pymupdf.open() as document:
+            for value in (80, 120, 160):
+                page = document.new_page(width=200, height=300)
+                page.insert_image(page.rect, stream=image_bytes(value, (100, 150)))
+            document.save(source)
+        self.ns["PREVIEW_PAGES"] = "3"
+        render = Mock(wraps=self.ns["pdf_page_bytes"])
+        with patch.dict(self.ns, pdf_page_bytes=render):
+            shown = self.run_preview()
+        render.assert_called_once()
+        self.assertEqual(len(shown), 1)
+        self.assertIn("00003.png", shown[0].args[0].data)
+        self.assertFalse(self.output.exists())
+
+    def test_loose_image_preview_copies_only_requested_pages(self):
+        for index in range(1, 4):
+            (self.input / f"{index}.png").write_bytes(image_bytes(index * 50))
+        self.ns.update(PREVIEW_BOOK="images", PREVIEW_PAGES="3")
+        prepare = Mock(wraps=self.ns["prepare_book"])
+        with patch.dict(self.ns, prepare_book=prepare):
+            shown = self.run_preview()
+        self.assertEqual(prepare.call_args.args[0], [(self.input / "3.png").resolve()])
+        self.assertEqual(len(shown), 1)
+        self.assertIn("3.png.png", shown[0].args[0].data)
+        self.assertFalse(self.output.exists())
+
+    def test_failed_preview_clears_previous_permission_to_batch(self):
+        (self.input / "001.png").write_bytes(image_bytes())
+        self.run_preview()
+        for pages in ("0", "abc", "1,", "1,2,3,4,5,6,7", "999"):
+            self.ns["PREVIEW_PAGES"] = pages
+            with self.subTest(pages=pages), self.assertRaises(ValueError):
+                self.run_preview()
+            self.assertIsNone(self.ns["_preview_state"])
+
+    def test_confirmation_is_required_and_cancel_does_not_start_batch(self):
+        (self.input / "001.png").write_bytes(image_bytes())
+        batch = Mock()
+        with patch.dict(self.ns, run_batch=batch), patch("builtins.input") as answer:
+            with self.assertRaisesRegex(ValueError, "preview"):
+                self.ns["confirm_batch"]()
+            answer.assert_not_called()
+            self.run_preview()
+            answer.return_value = ""
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.ns["confirm_batch"]()
+            batch.assert_not_called()
+            answer.return_value = " YES "
+            self.ns["confirm_batch"]()
+            batch.assert_called_once()
+            self.assertIs(batch.call_args.args[0], self.ns["_preview_state"]["pool"])
+
+    def test_changed_settings_or_input_require_another_preview(self):
+        source = self.input / "001.png"
+        source.write_bytes(image_bytes())
+        self.run_preview()
+        with patch("builtins.input", return_value="YES") as answer:
+            for key, value in (("TILE_SIZE", 256), ("COLOR_MODE", "Color"),
+                               ("ILLUSTRATION_SELECTION", "V3detail SPAN"), ("PREVIEW_PAGES", "1")):
+                previous = self.ns[key]
+                self.ns[key] = value
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "preview"):
+                    self.ns["confirm_batch"]()
+                self.ns[key] = previous
+            source.write_bytes(image_bytes(size=(20, 30)))
+            with self.assertRaisesRegex(ValueError, "Input files changed"):
+                self.ns["confirm_batch"]()
+            answer.assert_not_called()
+
+    def test_settings_changed_while_confirmation_is_open_cannot_start_batch(self):
+        (self.input / "001.png").write_bytes(image_bytes())
+        self.run_preview()
+
+        def change_settings(_prompt):
+            self.ns["COLOR_MODE"] = "Color"
+            return "YES"
+
+        with patch("builtins.input", side_effect=change_settings), patch.dict(self.ns, run_batch=Mock()):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.ns["confirm_batch"]()
+            self.ns["run_batch"].assert_not_called()
+
+    def test_comparison_escapes_filenames_and_aligns_detail_pixels(self):
+        pixels = np.random.default_rng(7).integers(0, 256, (67, 91, 3), dtype=np.uint8)
+        image = Image.fromarray(pixels)
+        result = image.resize((182, 134), Image.Resampling.NEAREST)
+        html = self.ns["comparison_html"](image, result, '<script>bad</script>', '"<model>"')
+        self.assertNotIn("<script>", html)
+        self.assertIn("&lt;script&gt;", html)
+        pictures = re.findall(r'src="data:image/png;base64,([^"]+)"', html)
+        self.assertEqual(len(pictures), 4)
+        with Image.open(io.BytesIO(base64.b64decode(pictures[2]))) as original_detail, \
+                Image.open(io.BytesIO(base64.b64decode(pictures[3]))) as result_detail:
+            self.assertEqual(original_detail.size, result_detail.size)
+            np.testing.assert_array_equal(np.asarray(original_detail), np.asarray(result_detail))
+
+    def test_background_writes_overlap_inference_and_finish_before_packing(self):
+        for index in range(5):
+            (self.input / f"{index}.png").write_bytes(image_bytes(index * 40))
+        saving = threading.Event()
+        second_inference = threading.Event()
+        real_save, real_upscale = self.ns["save_page"], self.ns["upscale"]
+        saved = []
+
+        def slow_save(result, output, local_output, signature):
+            if output.name == "0.png.png":
+                saving.set()
+                if not second_inference.wait(5):
+                    raise AssertionError("Inference waited for Drive before starting the second page")
+            times = real_save(result, output, local_output, signature)
+            saved.append(output.name)
+            return times
+
+        def infer_next(image, model, tile):
+            if model.calls == 1:
+                self.assertTrue(saving.wait(5))
+                second_inference.set()
+            return real_upscale(image, model, tile)
+
+        real_pack = self.ns["pack_zip"]
+
+        def pack_after_writes(*args, **kwargs):
+            self.assertEqual(len(saved), 5)
+            return real_pack(*args, **kwargs)
+
+        with patch.dict(self.ns, save_page=slow_save, upscale=infer_next, pack_zip=pack_after_writes):
+            self.run_batch()
+        self.assertTrue((self.output / "books" / "images.2x.zip.done.json").is_file())
+
+    def test_failed_page_write_preserves_previous_book_and_other_books_continue(self):
+        for title in ("A", "B"):
+            with ZipFile(self.input / f"{title}.cbz", "w") as archive:
+                archive.writestr("001.png", image_bytes())
+        self.run_batch()
+        book = self.output / "books" / "A.cbz.2x.zip"
+        marker = self.ns["completion_path"](book)
+        previous, previous_marker = book.read_bytes(), marker.read_bytes()
+        for title in ("A", "B"):
+            with ZipFile(self.input / f"{title}.cbz", "w") as archive:
+                archive.writestr("001.png", image_bytes(160))
+        real_save = self.ns["save_page"]
+
+        def fail_one(result, output, local_output, signature):
+            if "A.cbz" in output.parts:
+                raise OSError("checkpoint write failed")
+            return real_save(result, output, local_output, signature)
+
+        with patch.dict(self.ns, save_page=fail_one), self.assertRaisesRegex(OSError, "checkpoint write failed"):
+            self.run_batch()
+        self.assertEqual(book.read_bytes(), previous)
+        self.assertEqual(marker.read_bytes(), previous_marker)
+        with ZipFile(self.output / "books" / "B.cbz.2x.zip") as archive, \
+                Image.open(io.BytesIO(archive.read("001.png.png"))) as image:
+            self.assertEqual(image.getpixel((0, 0)), 160)
+
+    def test_large_page_tile_fallback_does_not_slow_smaller_pages(self):
+        self.ns["TILE_SIZE"] = 0
+        for index, size in enumerate(((100, 200), (50, 100), (100, 200)), 1):
+            (self.input / f"{index}.png").write_bytes(image_bytes(size=size))
+        attempts = []
+
+        def downshift(image, model, tile):
+            attempts.append((image.size, tile))
+            return image.resize((image.width * 2, image.height * 2)), 128 if image.height == 200 else tile
+
+        with patch.dict(self.ns, upscale=downshift):
+            self.run_batch()
+        self.assertEqual(attempts, [((100, 200), 0), ((50, 100), 0), ((100, 200), 128)])
+
+    @unittest.skipUnless(os.environ.get("MANGAJANAI_TEST_MODEL"), "Set MANGAJANAI_TEST_MODEL to verified official weights for the optional CPU quality check")
+    def test_official_model_tiled_output_stays_close_to_full_page(self):
+        path = Path(os.environ["MANGAJANAI_TEST_MODEL"])
+        manga_hashes = {sha for _, sha in self.ns["MODELS"].values()}
+        color_hashes = {sha for _, sha, _ in self.ns["ILLUSTRATION_MODELS"].values()}
+        sha = self.ns["file_hash"](path)
+        self.assertIn(sha, manga_hashes | color_hashes)
+        model = self.ns["ModelLoader"]().load_from_file(path).eval().float()
+        pixels = np.full((128, 96, 3), 255, dtype=np.uint8)
+        pixels[8:120:4, 8:88:4] = (80, 80, 80)
+        pixels[20:24, 8:88] = 0
+        pixels[8:120, 45:47] = 0
+        image = Image.fromarray(pixels)
+        if sha in manga_hashes:
+            image = image.convert("L")
+        whole = self.ns["infer"](image, model, 0)
+        tiled = self.ns["infer"](image, model, 32)
+        self.assertEqual(tiled.size, whole.size)
+        self.assertEqual(tiled.mode, whole.mode)
+        error = np.abs(np.asarray(whole).astype(np.int16) - np.asarray(tiled).astype(np.int16))
+        self.assertLess(float(error.mean()), 2.0)
+        self.assertLess(float(np.percentile(error, 99)), 8.0)
+
+
+class GPUNotebookTests(SharedNotebookTests, unittest.TestCase):
+    NOTEBOOK = GPU_NOTEBOOK
+    INFER_LABEL = "GPU inference"
+    EXPECTED_ACCELERATOR = "GPU"
+    EXPECTED_DEFAULT_TILE = 0
+
+    def patch_cache_clear(self):
+        return patch("torch.cuda.empty_cache")
+
+    def test_tiles_match_whole_page_at_odd_edges(self):
+        pixels = np.random.default_rng(1).integers(0, 256, size=(73, 91), dtype=np.uint8)
+        image = Image.fromarray(pixels).convert("RGB")
+        model = SmallModel(smooth=True)
+        whole = self.ns["infer"](image, model, 0)
+        tiled = self.ns["infer"](image, model, 16)
+        self.assertEqual(tiled.size, (182, 146))
+        np.testing.assert_array_equal(np.asarray(whole), np.asarray(tiled))
+
+    def test_oom_retries_then_stops_at_minimum(self):
+        sizes = []
+
+        def run(image, model, tile):
+            sizes.append(tile)
+            if tile != 128:
+                raise torch.cuda.OutOfMemoryError("test")
+            return image
+
+        image = Image.new("RGB", (3, 3))
+        with patch.dict(self.ns, infer=run), patch("torch.cuda.empty_cache"), contextlib.redirect_stdout(io.StringIO()):
+            result, tile = self.ns["upscale"](image, self.model, 0)
+        self.assertIs(result, image)
+        self.assertEqual(sizes, [0, 512, 256, 128])
+        self.assertEqual(tile, 128)
+        with patch.dict(self.ns, infer=Mock(side_effect=torch.cuda.OutOfMemoryError("test"))):
+            with self.assertRaisesRegex(RuntimeError, "128"):
+                self.ns["upscale"](image, self.model, 128)
+
+    def test_legacy_1920p_checkpoint_is_reused(self):
+        raw = image_bytes()
+        (self.input / "001.png").write_bytes(raw)
+        output = self.output / "pages" / "_images" / "001.png.png"
+        output.parent.mkdir(parents=True)
+        original_settings = json.dumps({"version": 1, "model": self.ns["MODELS"][1920][1], "tile": 0, "pad": 32})
+        signature = self.ns["hashlib"].sha256(original_settings.encode() + raw).hexdigest()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("mangajanai_signature", signature)
+        Image.new("L", (38, 54), 80).save(output, pnginfo=metadata)
+        self.run_batch()
+        self.assertEqual(self.model.calls, 0)
+        self.assertTrue((self.output / "books" / "images.2x.zip").is_file())
+
+
+class TPUNotebookTests(SharedNotebookTests, unittest.TestCase):
+    NOTEBOOK = TPU_NOTEBOOK
+    INFER_LABEL = "TPU inference"
+    EXPECTED_ACCELERATOR = "TPU"
+    EXPECTED_DEFAULT_TILE = 512
+
+    def patch_cache_clear(self):
+        return patch.dict(self.ns, empty_accelerator_cache=Mock())
+
+    def test_tpu_defaults_and_no_forbidden_apis(self):
+        self.assertEqual(self.ns["PRECISION"], "FP32")
+        self.assertIs(self.ns["COMPILE_MODEL"], True)
+        self.assertEqual(self.ns["TILE_SIZE"], 512)
+        notebook = json.loads(self.NOTEBOOK.read_text())
+        functions_src = next(cell["source"] for cell in notebook["cells"] if cell["id"] == "functions")
+        for forbidden in (
+            "torch.cuda",
+            "torch.tpu.is_available",
+            "torch.tpu.synchronize",
+            "torch.tpu.device_count",
+            "torch.tpu.current_device",
+        ):
+            self.assertNotIn(forbidden, functions_src)
+
+    def test_fixed_shape_padded_tiles_stay_static_and_match_interior(self):
+        pad = self.ns["PAD"]
+        tile = 16
+        expected_side = tile + 2 * pad
+
+        for size in ((73, 91), (11, 13)):
+            with self.subTest(size=size):
+                pixels = np.random.default_rng(11).integers(0, 256, size=(size[0], size[1], 3), dtype=np.uint8)
+                image = Image.fromarray(pixels)
+                seen_shapes = []
+
+                class RecordingModel(SmallModel):
+                    def __call__(self, tensor):
+                        self.calls += 1
+                        assert tensor.is_contiguous()
+                        seen_shapes.append(tuple(tensor.shape))
+                        if self.smooth:
+                            kernel = torch.ones(3, 1, 3, 3) / 9
+                            tensor = torch.nn.functional.conv2d(tensor, kernel, padding=1, groups=3)
+                        return torch.nn.functional.interpolate(tensor, scale_factor=2, mode="nearest")
+
+                tiled_exact = self.ns["infer"](image, RecordingModel(smooth=False), tile)
+                self.assertTrue(seen_shapes)
+                self.assertEqual(set(seen_shapes), {(1, 3, expected_side, expected_side)})
+                expected_exact = pixels.repeat(2, axis=0).repeat(2, axis=1)
+                np.testing.assert_array_equal(np.asarray(tiled_exact), expected_exact)
+
+                seen_shapes.clear()
+                smooth_whole = self.ns["infer"](image, SmallModel(smooth=True), 0)
+                smooth_tiled = self.ns["infer"](image, RecordingModel(smooth=True), tile)
+                self.assertEqual(set(seen_shapes), {(1, 3, expected_side, expected_side)})
+                self.assertEqual(smooth_tiled.size, smooth_whole.size)
+                np.testing.assert_array_equal(
+                    np.asarray(smooth_tiled)[2:-2, 2:-2],
+                    np.asarray(smooth_whole)[2:-2, 2:-2],
+                )
+
+    def test_tpu_oom_retries_for_torch_oom_and_pjrt_runtime_error(self):
+        sizes = []
+
+        def run_torch_oom(image, model, tile):
+            sizes.append(tile)
+            if tile != 128:
+                raise torch.OutOfMemoryError("HBM exhausted")
+            return image
+
+        image = Image.new("RGB", (3, 3))
+        with patch.dict(self.ns, infer=run_torch_oom, empty_accelerator_cache=Mock()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            result, tile = self.ns["upscale"](image, self.model, 0)
+        self.assertIs(result, image)
+        self.assertEqual(sizes, [0, 512, 256, 128])
+        self.assertEqual(tile, 128)
+
+        pjrt_sizes = []
+
+        def run_pjrt_oom(image, model, tile):
+            pjrt_sizes.append(tile)
+            if tile != 128:
+                raise RuntimeError("RESOURCE_EXHAUSTED: Out of memory while allocating TPU buffer")
+            return image
+
+        with patch.dict(self.ns, infer=run_pjrt_oom, empty_accelerator_cache=Mock()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            result, tile = self.ns["upscale"](image, self.model, 512)
+        self.assertIs(result, image)
+        self.assertEqual(pjrt_sizes, [512, 256, 128])
+        self.assertEqual(tile, 128)
+
+        with patch.dict(self.ns, infer=Mock(side_effect=RuntimeError("RESOURCE_EXHAUSTED: Out of memory"))), \
+                self.assertRaisesRegex(RuntimeError, "BF16"):
+            self.ns["upscale"](image, self.model, 128)
+
+    def test_tpu_precision_bf16_validation_and_checkpoint_invalidation(self):
+        weights = self.output / "models" / self.ns["MODELS"][1920][0]
+        weights.parent.mkdir(parents=True)
+        weights.write_bytes(b"verified weights")
+        specs = {1920: (weights.name, self.ns["file_hash"](weights))}
+
+        desc_fp32 = TestDescriptor()
+        loader = Mock()
+        loader.load_from_file.return_value = desc_fp32
+        with patch.dict(self.ns, MODELS=specs, ImageModelDescriptor=TestDescriptor, ModelLoader=Mock(return_value=loader)), \
+                self.patch_cache_clear(), contextlib.redirect_stdout(io.StringIO()):
+            self.ns["PRECISION"] = "FP32"
+            pool_fp32 = self.ns["ModelPool"]()
+            pool_fp32.get(1920)
+            self.assertEqual(desc_fp32.to_calls[-1][1]["dtype"], torch.float32)
+
+            desc_bf16 = TestDescriptor()
+            loader.load_from_file.return_value = desc_bf16
+            self.ns["PRECISION"] = "BF16"
+            pool_bf16 = self.ns["ModelPool"]()
+            pool_bf16.get(1920)
+            self.assertEqual(desc_bf16.to_calls[-1][1]["dtype"], torch.bfloat16)
+
+            no_bf16 = TestDescriptor()
+            no_bf16.supports_bfloat16 = False
+            loader.load_from_file.return_value = no_bf16
+            with self.assertRaisesRegex(ValueError, "BF16"):
+                self.ns["ModelPool"]().get(1920)
+
+        self.ns["PRECISION"] = "FP16"
+        with self.assertRaisesRegex(ValueError, "PRECISION"):
+            self.ns["ModelPool"]()
+        self.ns["PRECISION"] = "FP32"
+
+        pool = TestPool(self.ns, self.model, self.requests)
+        self.ns["PRECISION"] = "BF16"
+        with self.assertRaisesRegex(ValueError, "step 2"):
+            self.ns["run_batch"](pool)
+        self.ns["PRECISION"] = "FP32"
+        self.ns["COMPILE_MODEL"] = False
+        with self.assertRaisesRegex(ValueError, "step 2"):
+            self.ns["run_batch"](pool)
+        self.ns["COMPILE_MODEL"] = True
+
+        (self.input / "001.png").write_bytes(image_bytes())
+        self.run_batch()
+        self.assertEqual(self.model.calls, 1)
+        self.ns["PRECISION"] = "BF16"
+        self.run_batch()
+        self.assertEqual(self.model.calls, 2)
+
+    def test_compiled_model_uses_tpu_backend_and_handles_size_requirements(self):
+        desc = TestDescriptor(SizeRequirements(multiple_of=8))
+        desc.device = Mock(type="tpu")
+        compiled_inputs = []
+
+        def fake_compile(fn, backend=None):
+            self.assertEqual(backend, "tpu")
+
+            def runner(x):
+                compiled_inputs.append(tuple(x.shape))
+                self.assertTrue(x.is_contiguous())
+                return fn(x)
+
+            return runner
+
+        with patch("torch.compile", side_effect=fake_compile) as compile_mock:
+            compiled = self.ns["CompiledModel"](desc, compile_model=True)
+            compile_mock.assert_called_once()
+            out = compiled(torch.ones(1, 3, 5, 7))
+            self.assertEqual(compiled_inputs, [(1, 3, 8, 8)])
+            self.assertEqual(tuple(out.shape), (1, 3, 10, 14))
+
+            compile_mock.reset_mock()
+            eager = self.ns["CompiledModel"](desc, compile_model=False)
+            compile_mock.assert_not_called()
+            desc.device = torch.device("cpu")
+            out_eager = eager(torch.ones(1, 3, 5, 7))
+            self.assertEqual(tuple(out_eager.shape), (1, 3, 10, 14))
 
 
 if __name__ == "__main__":

@@ -1,29 +1,43 @@
 ![MangaJaNai Colab](assets/banner.svg)
 
-**Upscale manga and color illustrations on a Colab GPU.**
+**Upscale manga and color illustrations on Google Colab (GPU or TorchTPU).**
 
-[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/0xH4KU/mangajanai-colab/blob/main/MangaJaNai_Colab.ipynb)
+- **GPU (`CUDA · FP16`):** [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/0xH4KU/mangajanai-colab/blob/main/MangaJaNai_Colab_GPU.ipynb) · [MangaJaNai_Colab_GPU.ipynb](MangaJaNai_Colab_GPU.ipynb)
+- **TPU (`TorchTPU · FP32 / BF16`):** [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/0xH4KU/mangajanai-colab/blob/main/MangaJaNai_Colab_TPU.ipynb) · [MangaJaNai_Colab_TPU.ipynb](MangaJaNai_Colab_TPU.ipynb)
+
 [![Tests](https://github.com/0xH4KU/mangajanai-colab/actions/workflows/tests.yml/badge.svg)](https://github.com/0xH4KU/mangajanai-colab/actions/workflows/tests.yml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-7654ef.svg)](LICENSE)
 
-PDFs, CBZ/ZIP archives, and image folders go in. Lossless PNG pages in verified ZIPs come out. MangaJaNai handles grayscale pages; IllustrationJaNai handles color covers and pages. Both run at **2x FP16**, with resumable progress on Google Drive.
+PDFs, CBZ/ZIP archives, and image folders go in. Lossless PNG pages in verified ZIPs come out. MangaJaNai handles grayscale pages; IllustrationJaNai handles color covers and pages, both at **2x** with resumable progress on Google Drive.
 
-This is an independent community notebook powered by models from [the-database](https://github.com/the-database/MangaJaNai).
+This is an independent community repository powered by models from [the-database](https://github.com/the-database/MangaJaNai).
+
+## Choose a notebook
+
+| Notebook | Runtime | Precision | Tiling & compilation |
+| --- | --- | --- | --- |
+| [MangaJaNai_Colab_GPU.ipynb](MangaJaNai_Colab_GPU.ipynb) | Colab GPU (`CUDA`) | `FP16` | Full page (`TILE_SIZE=0`) with automatic smaller-tile retries on VRAM OOM |
+| [MangaJaNai_Colab_TPU.ipynb](MangaJaNai_Colab_TPU.ipynb) | Colab TPU (`v5e-1`, `v6e-1`+ via [TorchTPU](https://github.com/google-pytorch/torch_tpu); legacy `v2-8` is unsupported) | `FP32` default (`BF16` option) | Fixed padded tiles (`TILE_SIZE=512` → `576×576`) + `torch.compile(..., backend="tpu")` |
+
+> **TPU notes:** `FP32` matches GPU quality and avoids `BF16` gradient/halftone banding; `BF16` reduces HBM usage when needed. Fixed padded tiles keep XLA shapes static across pages so each model compiles once on its first tile. If installing `torch_tpu` detects a pre-loaded PyTorch runtime, restart the Colab session once and rerun Steps 1–2.
 
 ## Get started
 
-1. **Open the notebook in Colab.** Select **Runtime → Change runtime type → GPU**.
+1. **Open the matching notebook in Colab.** Select **Runtime → Change runtime type → GPU** (or **TPU `v5e-1` / `v6e-1`** for the TPU notebook).
 2. **Add your books to Drive.** The default input is `My Drive/Manga/input`. PDFs, CBZ/ZIP files, and image subfolders can share that folder.
-3. **Choose your settings.** Set separate input/output folders, choose manga and color models, then run steps 1–4.
-4. **Preview three pages.** Run step 5, inspect the saved images and timings, then run step 6 to process the batch.
+3. **Settings — step 1.** Set separate input/output folders. Auto matches manga models to each page's input height. Optionally choose a preview book and page numbers.
+4. **Compare — step 2.** This connects Drive, prepares the engine, and displays original/result pairs inside the notebook, with an overview and a detail crop at output pixel size. Formal outputs are untouched.
+5. **Decide — step 3.** Inspect the comparisons, then type **YES** to process all books. Pressing Enter stops. **Run all** also waits for this answer; it never starts the batch automatically.
 
-You can also [download the notebook](MangaJaNai_Colab.ipynb) and upload it through Colab's **File → Upload notebook** menu.
+You can also download either `.ipynb` file and upload it through Colab's **File → Upload notebook** menu.
 
 | Default | Value |
 | --- | --- |
-| Manga model | 1920p, matching `2x_MangaJaNai_1920p_V1_ESRGAN_70k.pth` |
+| Manga model | Auto, matching the full input page's height |
 | Color model | V3denoise FDAT |
-| Processing | Full page, with automatic smaller-tile retries on VRAM exhaustion |
+| Color routing | Auto; Grayscale and Color overrides are available |
+| Preview | First book, pages 1, 2, 3; configurable with `PREVIEW_BOOK` and `PREVIEW_PAGES` |
+| Processing | GPU: full page (`0`) with OOM tile fallback · TPU: fixed `512` padded tiles (`FP32`, compiled) |
 | Progress | PNG checkpoints kept on Drive |
 
 ## Choose models
@@ -46,7 +60,7 @@ Images are not resized to fit a model. Tile size does not affect model selection
 
 ### Color pages and illustrations
 
-Set `ILLUSTRATION_SELECTION`. Color is detected using channel differences, and the selected model preserves RGB throughout inference.
+Set `ILLUSTRATION_SELECTION`. Auto detects color using channel differences, including small saturated regions, and the selected model preserves RGB throughout inference. Set `COLOR_MODE` to **Color** for spot-color books or **Grayscale** for tinted black-and-white scans. Overrides apply to the entire batch, so process books needing different overrides separately.
 
 | Choice | Direction |
 | --- | --- |
@@ -58,7 +72,16 @@ Set `ILLUSTRATION_SELECTION`. Color is detected using channel differences, and t
 
 [IllustrationJaNai V3](https://github.com/the-database/MangaJaNai/releases/tag/3.0.0) is an upstream prerelease. Compare detail and denoise on a representative cover. All four included color models load through Spandrel 0.4.2 and support FP16; no FDAT patch is required.
 
-After changing a model or output folder, rerun **steps 1 and 4**. Changing only `TILE_SIZE` needs step 1 followed by a fresh preview.
+For faster color processing on lightly degraded sources, try a SPAN variant. Compare detail and denoise on the same cover before choosing.
+
+After changing settings, rerun **steps 1–2**, inspect the new comparisons, then run step 3. The batch refuses a missing/failed preview, changed processing settings, or changed input inventory (paths, sizes, or modification times).
+
+### Preview controls
+
+- `PREVIEW_BOOK`: a book path relative to the input folder, such as `Book01.cbz` or `Series/Book02.pdf`. Empty selects the first book; `images` selects loose images.
+- `PREVIEW_PAGES`: up to six page numbers separated by commas, such as `1,5,20`. Numbers follow natural reading order, starting at 1. PDF previews render only requested pages; loose-image previews copy only the selected files.
+- Each comparison shows the detected/forced color mode, selected model, input/output sizes, and effective tile size. The detail crop favors a region with visible contrast; the original is enlarged with nearest-neighbor to match result pixels.
+- Previews use temporary local files and leave formal PNG checkpoints, ZIPs, and completion records untouched. Models may still be downloaded to the shared cache. Preview pages are inferred again during the batch; tile calibration is reused.
 
 ## Results and resuming
 
@@ -73,15 +96,15 @@ Manga/output/
 └── models/   # Verified official weights
 ```
 
-Each page is encoded locally and checkpointed to Drive. ZIPs are packed directly from local PNGs, verified, uploaded, and verified again. Original inputs stay in place. Page fingerprints include input content, the actual model weights, and tile settings. Matching grayscale checkpoints from earlier 1920p versions are reusable; changing the color model only recalculates affected color pages.
+Each batch page is encoded locally and checkpointed to Drive. One background writer overlaps encoding/checkpoint transfers with GPU inference, with at most two pending writes. Every write must succeed before ZIP packing, completion records, or cleanup. ZIPs are packed directly from local PNGs, verified, uploaded, and verified again. Original inputs stay in place. Page fingerprints include input content, actual model weights, requested tile settings, and manual color overrides. Matching automatic grayscale checkpoints from earlier 1920p versions are reusable in fixed 1920p mode; changing the color model only recalculates affected color pages.
 
-Reconnect to a GPU and the same Drive, keep your settings, and run **steps 1–4, then step 6**. Incomplete books resume from valid PNGs. Completed books verify the source, settings, and ZIP checksum before skipping rendering, inference, and repacking. Verification still reads the source and ZIP; it is not an instant metadata-only check. `.part` files never count as finished.
+Reconnect to a GPU and the same Drive, keep your settings, and run **steps 1–3**, including a fresh preview and confirmation. Incomplete books resume from valid PNGs. Completed books verify the source, settings, and ZIP checksum before skipping rendering, inference, and repacking. Verification still reads the source and ZIP; it is not an instant metadata-only check. `.part` files never count as finished. Updated routing/settings invalidate old whole-book records, while compatible individual checkpoints can still be reused.
 
-Keep each `.done.json` beside its ZIP on Drive. You only need the ZIP to read the book. Preview deliberately checks individual pages even if a completed ZIP exists.
+Keep each `.done.json` beside its ZIP on Drive. You only need the ZIP to read the book. A failed book is reported and other books continue. At the end, any failures are listed and an error is raised; successful books and prior complete versions are preserved.
 
 ### Storage and cleanup
 
-`KEEP_PAGE_CHECKPOINTS=True` keeps resumable PNGs. Set it to `False` to remove only this tool's page PNGs after a ZIP has been verified and its completion record saved. Unfinished books and previews retain progress. Inputs, model caches, and unrelated files are kept. If the ZIP is later lost after cleanup, that book must be upscaled again.
+`KEEP_PAGE_CHECKPOINTS=True` keeps resumable PNGs. Set it to `False` to remove only this tool's page PNGs after a ZIP has been verified and its completion record saved. Unfinished books retain progress. Inputs, model caches, and unrelated files are kept. If the ZIP is later lost after cleanup, that book must be upscaled again.
 
 The Colab disk needs space for the current book's input, output PNGs, and ZIP. Drive stores both PNGs and ZIPs when checkpoints are kept. Upscaled PNGs can be substantially larger than source JPEGs.
 
@@ -91,13 +114,13 @@ The Colab disk needs space for the current book's input, output PNGs, and ZIP. D
 | --- | --- |
 | Input | PDF/archives are copied to the Colab disk; loose images retain their folder structure. |
 | PDF rendering | Full visible pages preserve rotation, crop, text, and annotations. Scans covering ≥90% of a page use native pixel density; other pages render at 1920 pixels high. |
-| Inference | One active GPU model at a time. Each model remembers its own smaller-tile fallback. |
-| Checkpoint | Each finished page is synchronized to Drive. Existing matching PNGs are reused. |
+| Inference | One active GPU model at a time. Smaller-tile fallbacks are remembered per model and image size; a large page does not force smaller pages to use tiny tiles. |
+| Checkpoint | A bounded background writer encodes PNGs and synchronizes them to Drive. Existing matching PNGs are reused. |
 | Output | Verified ZIP, then an atomic completion record. Optional checkpoint cleanup happens last. |
 
 PDF output uses `00001.png` numbering. Archive image names add `.png` to avoid collisions between a JPG and PNG with the same stem. Metadata such as `ComicInfo.xml` is retained. Loose images share `images.2x.zip` and keep their relative paths.
 
-Per-book timings separate input preparation, PDF rendering, model loading, GPU inference, PNG encoding, Drive checkpoints, local ZIP packing/verification, and upload/verification.
+Per-book timings separate input preparation, PDF rendering, model loading, GPU inference, PNG encoding, Drive checkpoints, local ZIP packing/verification, and upload/verification. Background write times overlap inference, so stage times do not add up to wall-clock elapsed time. Measure on your assigned GPU before judging throughput.
 
 ### Model downloads
 
@@ -114,7 +137,7 @@ Downloads come from official releases. Weight SHA-256 checksums are pinned; illu
 - PDF, CBZ/ZIP, and single-frame **8-bit JPG/JPEG, PNG, WebP, BMP** inputs.
 - Grayscale PNG output for manga; RGB PNG output for upscaled color pages.
 - Transparent pixels are composited on white. Convert high-bit-depth grayscale images first and unlock encrypted PDFs.
-- Color detection is heuristic: tinted paper can be classified as color.
+- Color detection is heuristic: tinted paper and tiny/low-saturation spot colors may need a manual override.
 - Tiles use 32 pixels of context and may differ slightly from full-page inference.
 - Composite/vector PDF pages default to 1920 pixels high; adjust `PDF_RENDER_HEIGHT` in the engine cell for more detail.
 - 4x, CBR/RAR, and EPUB conversion are outside this notebook's scope.
@@ -123,14 +146,20 @@ Downloads come from official releases. Weight SHA-256 checksums are pinned; illu
 
 ## Development
 
-The tests execute the notebook's engine cell directly using synthetic images and PDFs. They cover model routing, RGB preservation, tile boundaries, cache verification, resumable outputs, failed uploads, and cleanup boundaries. No GPU, Google account, or model downloads are needed.
+The tests execute both the GPU and TPU notebook engine cells directly using synthetic images and PDFs. They cover inline comparisons, explicit confirmation and stale-preview rejection, spot-color routing, RGB preservation, tile boundaries and size-specific fallback, fixed-shape TPU padding and compilation wiring, overlapping background writes, failed-book continuation, cache verification, resumable outputs, failed uploads, and cleanup boundaries. No GPU, TPU, Google account, or model downloads are needed.
 
 ```sh
 python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 ```
 
-Official manga and illustration weights have also been smoke-tested locally with small CPU FP16 inputs. Full Colab CUDA performance has not been benchmarked here.
+An optional test compares tiled and full-page inference on a synthetic line/halftone image using a verified official weight file:
+
+```sh
+MANGAJANAI_TEST_MODEL=/path/to/official-model.pth python -m unittest discover -s tests -k official_model -v
+```
+
+It uses CPU FP32 and checks the mean and 99th-percentile pixel error; this is a regression check, not a quality score against a ground-truth manga page. Official manga and illustration weights have also been smoke-tested locally with small CPU FP16 inputs. Full Colab CUDA performance has not been benchmarked here.
 
 ## License and credits
 
