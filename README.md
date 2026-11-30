@@ -8,7 +8,7 @@
 [![Tests](https://github.com/0xH4KU/mangajanai-colab/actions/workflows/tests.yml/badge.svg)](https://github.com/0xH4KU/mangajanai-colab/actions/workflows/tests.yml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-7654ef.svg)](LICENSE)
 
-PDFs, CBZ/ZIP archives, and image folders go in. Lossless PNG pages in verified ZIPs come out. MangaJaNai handles grayscale pages; IllustrationJaNai handles color covers and pages, both at **2x** with resumable progress on Google Drive.
+PDFs, EPUBs, CBZ/ZIP archives, and image folders go in. Lossless PNG pages in verified ZIPs come out. MangaJaNai handles grayscale pages; IllustrationJaNai handles color covers and pages, both at **2x** with resumable progress on Google Drive.
 
 This is an independent community repository powered by models from [the-database](https://github.com/the-database/MangaJaNai).
 
@@ -24,7 +24,7 @@ This is an independent community repository powered by models from [the-database
 ## Get started
 
 1. **Open the matching notebook in Colab.** Select **Runtime → Change runtime type → GPU** (or **TPU `v5e-1` / `v6e-1`** for the TPU notebook).
-2. **Add your books to Drive.** The default input is `My Drive/Manga/input`. PDFs, CBZ/ZIP files, and image subfolders can share that folder.
+2. **Add your books to Drive.** The default input is `My Drive/Manga/input`. PDFs, EPUBs, CBZ/ZIP files, and image subfolders can share that folder.
 3. **Settings — step 1.** Set separate input/output folders. Auto matches manga models to each page's input height. Optionally choose a preview book and page numbers.
 4. **Compare — step 2.** This connects Drive, prepares the engine, and displays original/result pairs inside the notebook, with an overview and a detail crop at output pixel size. Formal outputs are untouched.
 5. **Decide — step 3.** Inspect the comparisons, then type **YES** to process all books. Pressing Enter stops. **Run all** also waits for this answer; it never starts the batch automatically.
@@ -112,13 +112,14 @@ The Colab disk needs space for the current book's input, output PNGs, and ZIP. D
 
 | Stage | Behavior |
 | --- | --- |
-| Input | PDF/archives are copied to the Colab disk; loose images retain their folder structure. |
+| Input | PDF/EPUB/archives are copied to the Colab disk; loose images retain their folder structure. |
 | PDF rendering | Full visible pages preserve rotation, crop, text, and annotations. Scans covering ≥90% of a page use native pixel density; other pages render at 1920 pixels high. |
+| EPUB extraction | Embedded raster images are read directly from DRM-free EPUBs in OPF spine reading order (prepending any unreferenced cover image and excluding XHTML/CSS/OPF clutter). |
 | Inference | One active GPU model at a time. Smaller-tile fallbacks are remembered per model and image size; a large page does not force smaller pages to use tiny tiles. |
 | Checkpoint | A bounded background writer encodes PNGs and synchronizes them to Drive. Existing matching PNGs are reused. |
 | Output | Verified ZIP, then an atomic completion record. Optional checkpoint cleanup happens last. |
 
-PDF output uses `00001.png` numbering. Archive image names add `.png` to avoid collisions between a JPG and PNG with the same stem. Metadata such as `ComicInfo.xml` is retained. Loose images share `images.2x.zip` and keep their relative paths.
+PDF and EPUB outputs use `00001.png` numbering in reading order. Archive image names add `.png` to avoid collisions between a JPG and PNG with the same stem. Metadata such as `ComicInfo.xml` is retained for CBZ/ZIP inputs. Loose images share `images.2x.zip` and keep their relative paths.
 
 Per-book timings separate input preparation, PDF rendering, model loading, GPU inference, PNG encoding, Drive checkpoints, local ZIP packing/verification, and upload/verification. Background write times overlap inference, so stage times do not add up to wall-clock elapsed time. Measure on your assigned GPU before judging throughput.
 
@@ -134,19 +135,19 @@ Downloads come from official releases. Weight SHA-256 checksums are pinned; illu
 
 ## Compatibility
 
-- PDF, CBZ/ZIP, and single-frame **8-bit JPG/JPEG, PNG, WebP, BMP** inputs.
+- PDF, DRM-free EPUB, CBZ/ZIP, and single-frame **8-bit JPG/JPEG, PNG, WebP, BMP** inputs.
 - Grayscale PNG output for manga; RGB PNG output for upscaled color pages.
-- Transparent pixels are composited on white. Convert high-bit-depth grayscale images first and unlock encrypted PDFs.
+- Transparent pixels are composited on white. Convert high-bit-depth grayscale images first, unlock encrypted PDFs, and remove EPUB DRM.
 - Color detection is heuristic: tinted paper and tiny/low-saturation spot colors may need a manual override.
 - Tiles use 32 pixels of context and may differ slightly from full-page inference.
 - Composite/vector PDF pages default to 1920 pixels high; adjust `PDF_RENDER_HEIGHT` in the engine cell for more detail.
-- 4x, CBR/RAR, and EPUB conversion are outside this notebook's scope.
+- 4x, CBR/RAR, and repacking output back into EPUB are outside this notebook's scope.
 
 [Colab GPU availability and runtime limits vary](https://research.google.com/colaboratory/faq.html). Measure speed on your assigned runtime. PyTorch allocated/reserved VRAM is not the same metric as local system-memory usage.
 
 ## Development
 
-The tests execute both the GPU and TPU notebook engine cells directly using synthetic images and PDFs. They cover inline comparisons, explicit confirmation and stale-preview rejection, spot-color routing, RGB preservation, tile boundaries and size-specific fallback, fixed-shape TPU padding and compilation wiring, overlapping background writes, failed-book continuation, cache verification, resumable outputs, failed uploads, and cleanup boundaries. No GPU, TPU, Google account, or model downloads are needed.
+The tests execute both the GPU and TPU notebook engine cells directly using synthetic images, EPUBs, and PDFs. They cover inline comparisons, explicit confirmation and stale-preview rejection, spot-color routing, RGB preservation, tile boundaries and size-specific fallback, fixed-shape TPU padding and compilation wiring, overlapping background writes, failed-book continuation, cache verification, resumable outputs, failed uploads, and cleanup boundaries. No GPU, TPU, Google account, or model downloads are needed.
 
 ```sh
 python -m pip install -r requirements-dev.txt

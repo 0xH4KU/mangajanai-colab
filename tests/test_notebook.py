@@ -352,6 +352,231 @@ class SharedNotebookTests:
             self.run_batch()
         self.assertFalse((self.output / "books" / "Locked.pdf.2x.zip").exists())
 
+    def test_epub_spine_order_cover_svg_resume_preview_and_clean_zip(self):
+        source = self.input / "Book.epub"
+        container_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles>'
+            '<rootfile full-path="item/standard.opf" media-type="application/oebps-package+xml"/>'
+            '</rootfiles>'
+            '</container>'
+        )
+        encryption_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
+            'xmlns:enc="http://www.w3.org/2001/04/xmlenc#">'
+            '<enc:EncryptedData>'
+            '<enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>'
+            '<enc:CipherData><enc:CipherReference URI="item/font/body.otf"/></enc:CipherData>'
+            '</enc:EncryptedData>'
+            '</encryption>'
+        )
+        opf_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<package version="3.0" xmlns="http://www.idpf.org/2007/opf">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test</dc:title></metadata>'
+            '<manifest>'
+            '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+            '<item id="p-cover" href="xhtml/p-cover.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="p-1" href="xhtml/p-001.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="p-2" href="xhtml/p-002.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="p-3" href="xhtml/p-003.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="img-cover" href="image/m_cover.jpg" media-type="image/jpeg" properties="cover-image"/>'
+            '<item id="img-1" href="image/z_first.jpg" media-type="image/jpeg"/>'
+            '<item id="img-2" href="image/a_second%20page.png" media-type="image/png"/>'
+            '<item id="img-3" href="image/color_page.png" media-type="image/png"/>'
+            '<item id="img-nav" href="image/nav_icon.png" media-type="image/png"/>'
+            '<item id="css" href="style.css" media-type="text/css"/>'
+            '</manifest>'
+            '<spine>'
+            '<itemref idref="nav"/>'
+            '<itemref idref="p-cover"/>'
+            '<itemref idref="p-1"/>'
+            '<itemref idref="p-2"/>'
+            '<itemref idref="p-3"/>'
+            '</spine>'
+            '</package>'
+        )
+        with ZipFile(source, "w") as archive:
+            archive.writestr("mimetype", "application/epub+zip")
+            archive.writestr("META-INF/container.xml", container_xml)
+            archive.writestr("META-INF/encryption.xml", encryption_xml)
+            archive.writestr("item/standard.opf", opf_xml)
+            archive.writestr("item/style.css", "body { margin: 0; }")
+            archive.writestr("item/font/body.otf", b"obfuscated font bytes")
+            archive.writestr("item/nav.xhtml", '<html><body><img src="image/nav_icon.png"/></body></html>')
+            archive.writestr(
+                "item/xhtml/p-cover.xhtml",
+                '<html xmlns:xlink="http://www.w3.org/1999/xlink"><body>'
+                '<svg><image xlink:href="../image/m_cover.jpg"/></svg></body></html>',
+            )
+            archive.writestr("item/xhtml/p-001.xhtml", '<html><body><img src="../image/z_first.jpg"></body></html>')
+            archive.writestr(
+                "item/xhtml/p-002.xhtml",
+                '<html><body><svg><image href="../image/a_second%20page.png"/></svg></body></html>',
+            )
+            archive.writestr("item/xhtml/p-003.xhtml", '<html><body><img src="../image/color_page.png"/></body></html>')
+            archive.writestr("item/image/m_cover.jpg", image_bytes(40, format="JPEG"))
+            archive.writestr("item/image/z_first.jpg", image_bytes(100, format="JPEG"))
+            archive.writestr("item/image/a_second page.png", image_bytes(160))
+            archive.writestr("item/image/color_page.png", image_bytes((230, 30, 10), color=True))
+            archive.writestr("item/image/nav_icon.png", image_bytes(220))
+        original = source.read_bytes()
+
+        self.run_batch(limit=1)
+        book = self.output / "books" / "Book.epub.2x.zip"
+        self.assertFalse(book.exists())
+        self.assertTrue((self.output / "pages" / "_epubs" / "Book.epub" / "00001.png").is_file())
+        self.assertEqual(self.model.calls, 1)
+
+        self.run_batch()
+        self.assertEqual(self.model.calls, 4)
+        with ZipFile(book) as archive:
+            self.assertEqual(archive.namelist(), ["00001.png", "00002.png", "00003.png", "00004.png"])
+            with Image.open(io.BytesIO(archive.read("00001.png"))) as image:
+                self.assertEqual(image.size, (38, 54))
+                self.assertEqual(image.mode, "L")
+                self.assertAlmostEqual(image.getpixel((0, 0)), 40, delta=2)
+            with Image.open(io.BytesIO(archive.read("00002.png"))) as image:
+                self.assertAlmostEqual(image.getpixel((0, 0)), 100, delta=2)
+            with Image.open(io.BytesIO(archive.read("00003.png"))) as image:
+                self.assertEqual(image.getpixel((0, 0)), 160)
+            with Image.open(io.BytesIO(archive.read("00004.png"))) as image:
+                self.assertEqual(image.mode, "RGB")
+                self.assertEqual(image.getpixel((0, 0)), (230, 30, 10))
+
+        self.run_batch()
+        self.assertEqual(self.model.calls, 4)
+        self.assertEqual(source.read_bytes(), original)
+
+        self.ns.update(PREVIEW_BOOK="Book.epub", PREVIEW_PAGES="3")
+        shown = self.run_preview()
+        self.assertEqual(len(shown), 1)
+        self.assertIn("Book.epub / 00003.png", shown[0].args[0].data)
+
+    def test_epub_unreferenced_cover_epub2_meta_and_manifest_fallback(self):
+        container_xml = (
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>'
+        )
+        # EPUB 2 cover not in spine + direct image itemref in spine
+        source = self.input / "Direct.epub"
+        opf_direct = (
+            '<package version="2.0" xmlns="http://www.idpf.org/2007/opf">'
+            '<metadata><meta name="cover" content="cover-id"/></metadata>'
+            '<manifest>'
+            '<item id="cover-id" href="images/cover.png" media-type="image/png"/>'
+            '<item id="page1" href="images/001.png" media-type="image/png"/>'
+            '</manifest>'
+            '<spine><itemref idref="page1"/></spine>'
+            '</package>'
+        )
+        with ZipFile(source, "w") as archive:
+            archive.writestr("META-INF/container.xml", container_xml)
+            archive.writestr("OEBPS/content.opf", opf_direct)
+            archive.writestr("OEBPS/images/cover.png", image_bytes(50))
+            archive.writestr("OEBPS/images/001.png", image_bytes(180))
+
+        # CSS-only spine wrapper falls back to manifest images with cover first
+        fallback = self.input / "Fallback.epub"
+        opf_fallback = (
+            '<package version="3.0" xmlns="http://www.idpf.org/2007/opf">'
+            '<manifest>'
+            '<item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="img1" href="img1.png" media-type="image/png"/>'
+            '<item id="cov" href="cov.png" media-type="image/png" properties="cover-image"/>'
+            '</manifest>'
+            '<spine><itemref idref="p1"/></spine>'
+            '</package>'
+        )
+        with ZipFile(fallback, "w") as archive:
+            archive.writestr("META-INF/container.xml", container_xml)
+            archive.writestr("OEBPS/content.opf", opf_fallback)
+            archive.writestr("OEBPS/p1.xhtml", "<html><body><div class='bg'/></body></html>")
+            archive.writestr("OEBPS/img1.png", image_bytes(200))
+            archive.writestr("OEBPS/cov.png", image_bytes(70))
+
+        self.run_batch()
+        with ZipFile(self.output / "books" / "Direct.epub.2x.zip") as archive:
+            self.assertEqual(archive.namelist(), ["00001.png", "00002.png"])
+            with Image.open(io.BytesIO(archive.read("00001.png"))) as image:
+                self.assertEqual(image.getpixel((0, 0)), 50)
+            with Image.open(io.BytesIO(archive.read("00002.png"))) as image:
+                self.assertEqual(image.getpixel((0, 0)), 180)
+        with ZipFile(self.output / "books" / "Fallback.epub.2x.zip") as archive:
+            self.assertEqual(archive.namelist(), ["00001.png", "00002.png"])
+            with Image.open(io.BytesIO(archive.read("00001.png"))) as image:
+                self.assertEqual(image.getpixel((0, 0)), 70)
+            with Image.open(io.BytesIO(archive.read("00002.png"))) as image:
+                self.assertEqual(image.getpixel((0, 0)), 200)
+
+    def test_epub_drm_invalid_structure_and_unsafe_paths_are_rejected(self):
+        container_xml = (
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="content.opf"/></rootfiles></container>'
+        )
+        opf_basic = (
+            '<package version="3.0" xmlns="http://www.idpf.org/2007/opf">'
+            '<manifest><item id="img" href="001.png" media-type="image/png"/></manifest>'
+            '<spine><itemref idref="img"/></spine></package>'
+        )
+
+        # 1. DRM-encrypted EPUB
+        drm = self.input / "Locked.epub"
+        with ZipFile(drm, "w") as archive:
+            archive.writestr("META-INF/container.xml", container_xml)
+            archive.writestr(
+                "META-INF/encryption.xml",
+                '<encryption xmlns:enc="http://www.w3.org/2001/04/xmlenc#">'
+                '<enc:EncryptedData>'
+                '<enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>'
+                '<enc:CipherData><enc:CipherReference URI="001.png"/></enc:CipherData>'
+                '</enc:EncryptedData></encryption>',
+            )
+            archive.writestr("content.opf", opf_basic)
+            archive.writestr("001.png", image_bytes())
+        with self.assertRaisesRegex(ValueError, "DRM"):
+            self.run_batch()
+        self.assertFalse((self.output / "books" / "Locked.epub.2x.zip").exists())
+        drm.unlink()
+
+        # 2. Missing container.xml
+        missing = self.input / "Broken.epub"
+        with ZipFile(missing, "w") as archive:
+            archive.writestr("001.png", image_bytes())
+        with self.assertRaisesRegex(ValueError, "container.xml"):
+            self.run_batch()
+        missing.unlink()
+
+        # 3. Text-only EPUB (no images)
+        text_only = self.input / "Novel.epub"
+        with ZipFile(text_only, "w") as archive:
+            archive.writestr("META-INF/container.xml", container_xml)
+            archive.writestr(
+                "content.opf",
+                '<package version="3.0" xmlns="http://www.idpf.org/2007/opf">'
+                '<manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                '<spine><itemref idref="c1"/></spine></package>',
+            )
+            archive.writestr("c1.xhtml", "<html><body><p>Text only</p></body></html>")
+        with self.assertRaisesRegex(ValueError, "no supported images"):
+            self.run_batch()
+        text_only.unlink()
+
+        # 4. Unsafe path traversal in OPF href
+        unsafe = self.input / "Unsafe.epub"
+        with ZipFile(unsafe, "w") as archive:
+            archive.writestr("META-INF/container.xml", container_xml)
+            archive.writestr(
+                "content.opf",
+                '<package version="3.0" xmlns="http://www.idpf.org/2007/opf">'
+                '<manifest><item id="bad" href="../../escape.png" media-type="image/png"/></manifest>'
+                '<spine><itemref idref="bad"/></spine></package>',
+            )
+        with self.assertRaisesRegex(ValueError, "Unsafe"):
+            self.run_batch()
+
     def test_image_folders_produce_zip_only_after_complete_run(self):
         (self.input / "001.png").write_bytes(image_bytes())
         chapter = self.input / "Book" / "chapter"
